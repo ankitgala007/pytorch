@@ -10,10 +10,13 @@
 #include <ATen/Functions.h>
 #include <ATen/NativeFunctions.h>
 #else
+#include <ATen/ops/cat.h>
 #include <ATen/ops/gather_native.h>
+#include <ATen/ops/ones.h>
 #include <ATen/ops/scatter_add_native.h>
 #include <ATen/ops/scatter_native.h>
 #include <ATen/ops/view_as_real.h>
+#include <ATen/ops/zeros.h>
 #endif
 
 namespace at::native {
@@ -177,7 +180,8 @@ static void scatter_reduce_metal(const Tensor& self,
                                  int64_t dim,
                                  const Tensor& index,
                                  const Tensor& src,
-                                 std::string_view op) {
+                                 std::string_view op,
+                                 bool split_long_prod = true) {
   TORCH_CHECK(index.scalar_type() == ScalarType::Long || index.scalar_type() == ScalarType::Int,
               "scatter_reduce: expected index to be Long or Int, got ",
               index.scalar_type());
@@ -190,14 +194,57 @@ static void scatter_reduce_metal(const Tensor& self,
   // The operation is normally nondeterministic because of atomic accumulation
   // across multiple threads. To make it deterministic, dispatch only one thread
   // per batch, so the accumulations are serialized.
-  const bool serial = at::globalContext().deterministicAlgorithms() &&
+  const bool deterministic_float = at::globalContext().deterministicAlgorithms() &&
       !c10::isIntegralType(self.scalar_type(), /*includeBool=*/true) && (op == "add" || op == "prod");
+  // int64 prod has no atomic kernel (Metal lacks a 64-bit compare-and-swap), so
+  // it always takes the serial path.
+  const bool long_prod = self.scalar_type() == ScalarType::Long && op == "prod";
+  const bool serial = deterministic_float || long_prod;
   const auto opmath_type = toOpMathType(self.scalar_type());
   if (serial && (self.scalar_type() != opmath_type || index.scalar_type() != ScalarType::Long)) {
     auto self_opmath = self.to(opmath_type);
     scatter_reduce_metal(self_opmath, dim, index.to(ScalarType::Long), src.to(opmath_type), op);
     self.copy_(self_opmath);
     return;
+  }
+  // The serial kernel runs one thread per slice along dim, which leaves the GPU
+  // mostly idle when there are few slices (e.g. 1-D inputs). Split dim into
+  // chunks, scatter each chunk into its own copy of the output in parallel and
+  // multiply the copies together. Integer products wrap modulo 2**64, so the
+  // result is exact and independent of the order.
+  if (long_prod && split_long_prod && ndim < c10::metal::max_ndim) {
+    constexpr int64_t target_threads = 16384;
+    constexpr int64_t min_chunk_len = 32;
+    constexpr int64_t max_partial_numel = 1 << 24;
+    const int64_t dim_size = index.size(dim);
+    const int64_t slices = total / dim_size;
+    const int64_t chunks = std::min({(target_threads + slices - 1) / slices,
+                                     dim_size / min_chunk_len,
+                                     max_partial_numel / std::max<int64_t>(self.numel(), 1)});
+    if (chunks > 1) {
+      const int64_t chunk_len = (dim_size + chunks - 1) / chunks;
+      auto src_view = src;
+      for (const auto i : c10::irange(index.dim())) {
+        src_view = src_view.narrow(i, 0, index.size(i));
+      }
+      auto pad_shape = index.sizes().vec();
+      pad_shape[dim] = chunk_len * chunks - dim_size;
+      // Padding scatters 1 into position 0, which leaves the product unchanged.
+      // The chunk index goes right after dim, so dim keeps its position in
+      // out-of-bounds error messages.
+      auto index_chunks = at::cat({index, at::zeros(pad_shape, index.options())}, dim)
+                              .unflatten(dim, {chunks, chunk_len})
+                              .transpose(dim, dim + 1);
+      auto src_chunks = at::cat({src_view, at::ones(pad_shape, src.options())}, dim)
+                            .unflatten(dim, {chunks, chunk_len})
+                            .transpose(dim, dim + 1);
+      auto partial_shape = self.sizes().vec();
+      partial_shape.insert(partial_shape.begin() + dim + 1, chunks);
+      auto partial = at::ones(partial_shape, self.options());
+      scatter_reduce_metal(partial, dim, index_chunks, src_chunks, op, /*split_long_prod=*/false);
+      self.mul_(partial.prod(dim + 1));
+      return;
+    }
   }
   const bool use_dense =
       !serial && can_use_dense_scatter(self, index, dim) && src.is_contiguous() && src.sizes() == index.sizes();

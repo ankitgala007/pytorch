@@ -210,6 +210,16 @@ struct ScatterAtomicApply<long, ScatterReduceOp::Amax> {
   }
 };
 
+// Metal has no 64-bit compare-and-swap, so int64 prod cannot be atomic. The
+// host only dispatches it through the serial strided kernel, where each thread
+// owns a distinct set of output elements, so a plain read-modify-write is safe.
+template <>
+struct ScatterAtomicApply<long, ScatterReduceOp::Prod> {
+  static inline void apply(device long* output, long out_offset, long src_val) {
+    output[out_offset] *= src_val;
+  }
+};
+
 // Toggle the sign bit of every element. Used as the pre- and post-pass that
 // brackets a signed int64 amin/amax scatter (the encoding is its own inverse).
 kernel void scatter_signbit_xor_long(
@@ -545,8 +555,8 @@ kernel void gather_strided(
 // which AtomicType<T> provides atomic_binary_op: float, int, half, bfloat,
 // short, char, uchar, bool. amin/amax for complex is undefined and rejected
 // at the meta-func level. long has its own specialization for amin/amax (via
-// Metal's 64-bit atomic_min/max on ulong with sign-flip encoding) but no
-// equivalent for prod.
+// Metal's 64-bit atomic_min/max on ulong with sign-flip encoding) and a
+// serial-only, non-atomic prod (registered below).
 #define REGISTER_SCATTER_PROD_MIN_MAX_DTYPE(DTYPE)   \
   REGISTER_SCATTER_REDUCE_FOR_OP(DTYPE, prod, Prod); \
   REGISTER_SCATTER_REDUCE_FOR_OP(DTYPE, amin, Amin); \
@@ -591,6 +601,8 @@ REGISTER_SCATTER_OPS_SET_ADD(half2);
 REGISTER_SCATTER_REDUCE_STRIDED(float, long, add, Add, true);
 REGISTER_SCATTER_REDUCE_STRIDED(float, long, prod, Prod, true);
 REGISTER_SCATTER_REDUCE_STRIDED(float2, long, add, Add, true);
+// int64 prod: serial only, see ScatterAtomicApply<long, ScatterReduceOp::Prod>.
+REGISTER_SCATTER_REDUCE_STRIDED(long, long, prod, Prod, true);
 
 REGISTER_GATHER_DTYPE(float8_e4m3fn);
 REGISTER_SCATTER_SET_DTYPE(float8_e4m3fn);

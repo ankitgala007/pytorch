@@ -23064,10 +23064,6 @@ DecorateInfo(unittest.skip("Skipped!"), 'TestDecomp', 'test_quick'),
         # and scatter_reduce hasn't been added to the whitelist in gen_variable_type yet
         dtypes=all_types_and(torch.float16, torch.bfloat16, torch.bool),
         dtypesIfCUDA=all_types_and(torch.float16, torch.bfloat16),
-        # MPS: int64 prod is not supported (no atomic_binary_op for 64-bit).
-        dtypesIfMPS=_dispatch_dtypes(
-            t for t in all_types_and(torch.float16, torch.bfloat16, torch.bool) if t != torch.int64
-        ),
         dtypesIfHpu=custom_types(torch.float32, torch.bfloat16),
         sample_inputs_func=sample_inputs_scatter_reduce,
     ),

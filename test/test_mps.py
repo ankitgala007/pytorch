@@ -8696,6 +8696,44 @@ class TestMPS(TestCaseMPS):
             helper((4, 5, 9, 8), 2, (3, 4, 10, 6), (3, 4, 10, 6), reduce_str=reduce_type)
             helper((4, 5, 9, 8), 2, (3, 3, 7, 5), (3, 4, 10, 6), reduce_str=reduce_type)
 
+    def test_scatter_reduce_prod_int64(self):
+        # Metal has no 64-bit atomic multiply, so int64 prod runs serially,
+        # split into chunks along dim when dim is long (the larger shapes).
+        # Values above 2**31 check that nothing is narrowed to int32.
+        def helper(shape, dim, idx_shape, idx_dtype=torch.int64, include_self=True, transpose=False):
+            cpu_x = torch.randint(-3, 4, shape, dtype=torch.int64)
+            cpu_x.view(-1)[0] = 2**40
+            cpu_src = torch.randint(-3, 4, idx_shape, dtype=torch.int64)
+            cpu_src.view(-1)[0] = 3 * 2**31
+            cpu_idx = torch.randint(0, shape[dim], idx_shape, dtype=idx_dtype)
+            if transpose:
+                cpu_x = cpu_x.t()
+                cpu_src = cpu_src.t()
+                cpu_idx = cpu_idx.t()
+                dim = 1 - dim
+            x, src, idx = cpu_x.to("mps"), cpu_src.to("mps"), cpu_idx.to("mps")
+            expected = cpu_x.scatter_reduce(dim, cpu_idx, cpu_src, "prod", include_self=include_self)
+            self.assertEqual(x.scatter_reduce(dim, idx, src, "prod", include_self=include_self), expected)
+            expected = cpu_x.scatter(dim, cpu_idx, cpu_src, reduce="multiply")
+            self.assertEqual(x.scatter(dim, idx, src, reduce="multiply"), expected)
+
+        for include_self in [True, False]:
+            for idx_dtype in [torch.int64, torch.int32]:
+                helper((5,), 0, (12,), idx_dtype, include_self)
+                helper((4, 6), 0, (9, 6), idx_dtype, include_self)
+                helper((4, 6), 1, (4, 10), idx_dtype, include_self)
+                helper((3, 5, 4), 1, (2, 8, 3), idx_dtype, include_self)
+                helper((6, 4), 0, (8, 4), idx_dtype, include_self, transpose=True)
+                helper((7,), 0, (5000,), idx_dtype, include_self)
+                helper((3, 50), 1, (2, 999), idx_dtype, include_self)
+                helper((40, 6), 0, (700, 6), idx_dtype, include_self, transpose=True)
+
+        x = torch.ones(5, dtype=torch.int64, device="mps")
+        idx = torch.full((1000,), 7, device="mps")
+        with self.assertRaisesRegex(RuntimeError, "index 7 is out of bounds for dimension 0 with size 5"):
+            x.scatter_reduce(0, idx, torch.ones_like(idx), "prod")
+            torch.mps.synchronize()
+
     def test_is_nonzero(self):
         self.assertFalse(torch.is_nonzero(torch.tensor([0.]).to('mps')))
         self.assertTrue(torch.is_nonzero(torch.tensor([1.5]).to('mps')))
